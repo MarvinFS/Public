@@ -134,6 +134,7 @@ class ClaudeBar:
         self._refresh_thread: Optional[threading.Thread] = None
         self._refresh_lock = threading.Lock()
         self._refresh_again = False
+        self._refresh_force = False
         # Set to end the wait between two refreshes early: by Exit, and by a Settings save
         # (the wait then starts again with the interval as saved).
         self._wake = threading.Event()
@@ -170,7 +171,7 @@ class ClaudeBar:
         except Exception as e:
             get_logger().debug("No cached data available: %s", e)
 
-    def _refresh(self) -> None:
+    def _refresh(self, manual: bool = False) -> None:
         """Refresh usage data and update tray."""
         # Single-flight: refresh loop, manual button and sign-in all
         # call this on separate threads. A call that finds a collect running leaves
@@ -178,13 +179,20 @@ class ClaudeBar:
         # request made mid-collect is served by a collect that starts after it.
         # The outer check runs again after release, for a request that set the
         # flag between the holder's last check and its release.
+        if manual:
+            self._refresh_force = True
         self._refresh_again = True
         while self._refresh_again and self._refresh_lock.acquire(blocking=False):
             try:
                 while self._refresh_again:
                     self._refresh_again = False
+                    force = getattr(self, "_refresh_force", False)
+                    self._refresh_force = False
                     try:
-                        combined = self.collector.collect_combined()
+                        if force and isinstance(self.collector, DataCollector):
+                            combined = self.collector.collect_combined(force=True)
+                        else:
+                            combined = self.collector.collect_combined()
                         if self.tray:
                             self.tray.update_combined(combined)
                     except Exception:
@@ -223,7 +231,7 @@ class ClaudeBar:
 
     def _on_refresh(self) -> None:
         """Handle manual refresh request."""
-        threading.Thread(target=self._refresh, daemon=True).start()
+        threading.Thread(target=self._refresh, kwargs={"manual": True}, daemon=True).start()
 
     def _engine_switches(self) -> tuple:
         return (self.config.claude_enabled, self.config.codex_enabled,

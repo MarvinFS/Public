@@ -520,14 +520,16 @@ class DataCollector:
             for m in usage.models
         ]
 
-    def collect_antigravity(self) -> AntigravitySnapshot:
+    def collect_antigravity(self, force: bool = False) -> AntigravitySnapshot:
         """Collect Google Antigravity quotas and local conversation DB usage."""
         snapshot = AntigravitySnapshot(timestamp=datetime.now())
         api_failed = False
 
         try:
-            ag_data = fetch_antigravity_usage()
+            ag_data = fetch_antigravity_usage(force=True) if force else fetch_antigravity_usage()
             if ag_data.is_valid:
+                if ag_data.from_cooldown and ag_data.fetched_at is not None:
+                    snapshot.timestamp = ag_data.fetched_at
                 snapshot.session_percent = ag_data.session_percent
                 snapshot.session_reset = ag_data.session_reset
                 snapshot.session_available = ag_data.has_session_window
@@ -540,10 +542,11 @@ class DataCollector:
                 snapshot.extra_buckets = ag_data.extra_buckets
                 snapshot.plan_type = ag_data.plan_type
                 snapshot.email = ag_data.email
-                session, used, resets_at, _ = snapshot.charted_window()
-                if ag_data.five_hour if session else ag_data.weekly:
-                    _record_quota(quota_history.window_key("antigravity", session), used, resets_at,
-                                  snapshot.timestamp)
+                if not ag_data.from_cooldown:
+                    session, used, resets_at, _ = snapshot.charted_window()
+                    if ag_data.five_hour if session else ag_data.weekly:
+                        _record_quota(quota_history.window_key("antigravity", session), used, resets_at,
+                                      snapshot.timestamp)
                 snapshot.available = True
                 if self._antigravity_error is not None:
                     logger.info("Antigravity usage recovered")
@@ -612,7 +615,7 @@ class DataCollector:
         """Whether Settings has the engine switched on."""
         return getattr(self._config, flag, True)
 
-    def collect_combined(self) -> CombinedSnapshot:
+    def collect_combined(self, force: bool = False) -> CombinedSnapshot:
         """Collect data from Claude, OpenAI/Codex, DeepSeek and Antigravity, each on its own.
 
         An engine switched off in Settings is not collected at all: no request, no log
@@ -645,7 +648,9 @@ class DataCollector:
             lambda: DeepSeekSnapshot(timestamp=datetime.now(), error_message=failed,
                                      usage_error=failed)) if deepseek_on else None
         antigravity_snapshot = self._isolated(
-            "Antigravity", self.collect_antigravity, lambda: load_antigravity_cache()[0],
+            "Antigravity",
+            (lambda: self.collect_antigravity(force=True)) if force else self.collect_antigravity,
+            lambda: load_antigravity_cache()[0],
             lambda: AntigravitySnapshot(timestamp=datetime.now(), error_message=failed)) if antigravity_on else None
 
         return CombinedSnapshot(

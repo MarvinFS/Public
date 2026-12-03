@@ -3,7 +3,7 @@
 import io
 import json
 import sqlite3
-import urllib.error
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,65 +20,82 @@ from models import AntigravitySnapshot, CombinedSnapshot, Engine, ModelUsage, Qu
 
 UTC = timezone.utc
 
-# Exact captured retrieveUserQuotaSummary payload structure from live probe.
-LIVE_SUMMARY_FIXTURE = {
-    "groups": [
-        {
-            "displayName": "Gemini",
-            "buckets": [
+# Exact captured `agy usage --json` output structure from live `agy.exe 1.5.23`.
+LIVE_CLI_USAGE_FIXTURE = {
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "response": (
+        "Gemini Models\tWeekly Limit Remaining\t28%\t2026-11-26T18:00:00Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t25%\t2026-11-20T21:15:00Z\n"
+    ),
+    "duration_seconds": 0,
+    "num_turns": 0,
+    "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+    },
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
                 {
-                    "bucketId": "gemini-5h",
-                    "displayName": "5-hour",
-                    "remainingFraction": 0.252,
-                    "resetTime": "2026-11-20T21:15:00Z",
-                    "window": "5h",
-                    "disabled": False,
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "description": "You have used some of your 5-hour limit.",
+                            "window": "5h",
+                            "remaining_fraction": 0.252,
+                            "reset_time": "2026-11-20T21:15:00Z",
+                        },
+                        {
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "description": "You have used some of your weekly limit.",
+                            "window": "weekly",
+                            "remaining_fraction": 0.281,
+                            "reset_time": "2026-11-26T18:00:00Z",
+                        },
+                    ],
                 },
                 {
-                    "bucketId": "gemini-weekly",
-                    "displayName": "Weekly",
-                    "remainingFraction": 0.281,
-                    "resetTime": "2026-11-26T18:00:00Z",
-                    "window": "weekly",
-                    "disabled": False,
+                    "name": "Gemini 4 Argon",
+                    "buckets": [
+                        {
+                            "id": "gemini-argon-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z",
+                        }
+                    ],
                 },
-            ],
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "id": "3p-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z",
+                        },
+                        {
+                            "id": "3p-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "2026-11-27T20:00:00Z",
+                        },
+                    ],
+                },
+            ]
         },
-        {
-            "displayName": "Gemini 4 Argon",
-            "buckets": [
-                {
-                    "bucketId": "gemini-argon-weekly",
-                    "displayName": "Weekly",
-                    "remainingFraction": 1.0,
-                    "resetTime": "2026-11-27T20:00:00Z",
-                    "window": "weekly",
-                    "disabled": False,
-                }
-            ],
-        },
-        {
-            "displayName": "Claude & GPT",
-            "buckets": [
-                {
-                    "bucketId": "3p-5h",
-                    "displayName": "5-hour",
-                    "remainingFraction": 1.0,
-                    "resetTime": "2026-11-21T01:00:00Z",
-                    "window": "5h",
-                    "disabled": False,
-                },
-                {
-                    "bucketId": "3p-weekly",
-                    "displayName": "Weekly",
-                    "remainingFraction": 1.0,
-                    "resetTime": "2026-11-27T20:00:00Z",
-                    "window": "weekly",
-                    "disabled": False,
-                },
-            ],
-        },
-    ]
+    },
 }
 
 
@@ -195,74 +212,97 @@ def _make_step_metadata_blob(
     return bytes(buf)
 
 
-# ---- Static guard: zero Google OAuth client secrets in src/ ----------------
+# ---- Static guards: zero Google OAuth secrets or internal API calls in src/
 
-def test_no_google_oauth_client_secrets_in_src():
+def test_no_google_oauth_secrets_or_internal_api_calls_in_src():
     src_dir = Path(__file__).resolve().parent.parent / "src"
+    forbidden = (
+        "GOCSPX-",
+        "cloudcode-pa.googleapis.com",
+        "v1internal",
+        "antigravity/hub/",
+        "retrieveUserQuotaSummary",
+        "fetchAvailableModels",
+        "loadCodeAssist",
+    )
     for path in src_dir.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        assert "GOCSPX-" not in text, f"Hardcoded Google client secret found in {path.name}"
+        for needle in forbidden:
+            assert needle not in text, f"Forbidden token {needle!r} found in {path.name}"
+    for name in ("antigravity_auth.py", "antigravity_usage.py"):
+        text = (src_dir / name).read_text(encoding="utf-8")
+        assert "Bearer " not in text, f"Direct Bearer auth found in {name}"
 
 
 # ---- antigravity_auth tests ------------------------------------------------
 
 class TestAntigravityAuth:
     def test_uses_strictly_claudebar_profile_never_other_apps(self):
-        now = datetime(2026, 11, 20, 20, 0, tzinfo=UTC)
-        future = (now + timedelta(minutes=30)).isoformat()
-
-        assert antigravity_auth.discover_credential(now=now) is None
         assert antigravity_auth.has_claudebar_profile_token() is False
-        assert antigravity_auth.claudebar_account_status(now=now) == (False, None, None)
+        assert antigravity_auth.claudebar_account_status() == (False, None, None)
 
         cb_path = antigravity_auth.get_claudebar_token_path()
+        assert cb_path.parts[-3:] == (".gemini", "antigravity-cli", "antigravity-oauth-token")
         cb_path.parent.mkdir(parents=True, exist_ok=True)
         cb_path.write_text(json.dumps({
-            "token": {"access_token": "valid-cb", "expiry": future},
             "auth_method": "oauth-personal",
             "id_token_email": "cb@example.com",
         }), encoding="utf-8")
 
-        cred = antigravity_auth.discover_credential(now=now)
-        assert cred is not None and cred.access_token == "valid-cb"
-        assert cred.email == "cb@example.com" and cred.source == "claudebar"
-        assert antigravity_auth.claudebar_account_status(now=now) == (True, "cb@example.com", "claudebar")
+        assert antigravity_auth.has_claudebar_profile_token() is True
+        assert antigravity_auth.claudebar_account_status() == (True, "cb@example.com", "claudebar")
 
         assert antigravity_auth.sign_out_claudebar_profile() is True
-        assert antigravity_auth.discover_credential(now=now) is None
         assert antigravity_auth.has_claudebar_profile_token() is False
+        assert antigravity_auth.claudebar_account_status() == (False, None, None)
 
-    def test_expired_token_triggers_silent_agy_refresh(self, monkeypatch):
-        now = datetime.now(UTC)
-        cb_path = antigravity_auth.get_claudebar_token_path()
-        cb_path.parent.mkdir(parents=True, exist_ok=True)
-        cb_path.write_text(json.dumps({
-            "token": {"access_token": "expired-tok", "expiry": (now - timedelta(minutes=5)).isoformat()},
-            "auth_method": "oauth-personal",
-            "id_token_email": "cb@example.com",
-        }), encoding="utf-8")
+    def test_migrates_legacy_claudebar_profile_once(self):
+        legacy = antigravity_auth._get_legacy_token_path()
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"id_token_email": "legacy@example.com"}), encoding="utf-8")
 
-        refreshed = antigravity_auth.AntigravityCredential(
-            access_token="fresh-tok",
-            expires_at=now + timedelta(hours=1),
-            auth_method="oauth-personal",
-            email="cb@example.com",
-            source="claudebar",
+        signed_in, email, source = antigravity_auth.claudebar_account_status()
+        assert (signed_in, email, source) == (True, "legacy@example.com", "claudebar")
+        assert antigravity_auth.get_claudebar_token_path().is_file()
+        assert not legacy.exists()
+
+    def test_agy_env_isolates_home_and_strips_external_vars(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GEMINI_HOME", "/some/global/gemini")
+        monkeypatch.setenv("GEMINI_API_KEY", "secret-key")
+        monkeypatch.setenv("BROWSER", "/usr/bin/firefox")
+        env = antigravity_auth.agy_env(tmp_path)
+        expected_home = str(tmp_path.resolve())
+        assert env["HOME"] == expected_home
+        assert env["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+        assert env["SSH_CONNECTION"]
+        assert "GEMINI_HOME" not in env
+        assert "GEMINI_API_KEY" not in env
+        assert "BROWSER" not in env
+        if antigravity_auth.sys.platform == "win32":
+            assert env["USERPROFILE"] == expected_home
+
+    def test_parse_agy_version_and_prefer_supported_binary(self, tmp_path, monkeypatch):
+        assert antigravity_auth.parse_agy_version("1.5.23\n") == (1, 5, 23)
+        assert antigravity_auth.parse_agy_version("v1.5.22") == (1, 5, 22)
+        assert antigravity_auth.parse_agy_version("nope") is None
+
+        old_bin = tmp_path / "old_agy"
+        new_bin = tmp_path / "new_agy"
+        old_bin.write_text("old", encoding="utf-8")
+        new_bin.write_text("new", encoding="utf-8")
+        monkeypatch.setattr(antigravity_auth, "_candidate_agy_paths", lambda: [old_bin, new_bin])
+        monkeypatch.setattr(
+            antigravity_auth,
+            "get_agy_version",
+            lambda p: (1, 5, 18) if p == old_bin else (1, 5, 23),
         )
-        refresh_calls = []
-        monkeypatch.setattr(antigravity_auth, "refresh_claudebar_token", lambda: refresh_calls.append(1) or refreshed)
-        seen_auth = []
+        assert antigravity_auth.find_agy_executable() == new_bin
+        assert antigravity_auth.find_agy_executable(require_usage=True) == new_bin
 
-        def fake_req(url, headers, **kw):
-            seen_auth.append(headers.get("Authorization"))
-            if url.endswith("loadCodeAssist"):
-                return {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}
-            return LIVE_SUMMARY_FIXTURE
-
-        monkeypatch.setattr(antigravity_usage.http_json, "request_json", fake_req)
-        data = antigravity_usage.fetch_antigravity_usage()
-        assert data.is_valid and refresh_calls == [1]
-        assert all(h == "Bearer fresh-tok" for h in seen_auth)
+        monkeypatch.setattr(antigravity_auth, "_candidate_agy_paths", lambda: [old_bin])
+        assert antigravity_auth.find_agy_executable() == old_bin
+        assert antigravity_auth.find_agy_executable(require_usage=True) is None
 
     def test_validate_authorization_url_and_login_code(self):
         good = (
@@ -347,14 +387,14 @@ class TestAntigravityAuth:
         win_sha = hashlib.sha512(win_bytes).hexdigest()
         win_url = (
             "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-            "1.5.13-5999302598852608/windows-x64/cli_windows_x64.exe"
+            "1.5.23-5999302598852608/windows-x64/cli_windows_x64.exe"
         )
         win_dest = tmp_path / "win" / "bin" / "agy.exe"
         monkeypatch.setattr(antigravity_auth, "_cli_target",
                             lambda: ("windows_amd64", "windows-x64", "cli_windows_x64.exe", False))
         monkeypatch.setattr(antigravity_auth, "get_managed_agy_path", lambda: win_dest)
         monkeypatch.setattr(antigravity_auth.http_json, "request_json",
-                            lambda url, headers, **kw: {"version": "1.5.13", "url": win_url, "sha512": win_sha})
+                            lambda url, headers, **kw: {"version": "1.5.23", "url": win_url, "sha512": win_sha})
         monkeypatch.setattr(antigravity_auth.urllib.request, "urlopen",
                             lambda req, timeout=300: io.BytesIO(win_bytes))
 
@@ -373,14 +413,14 @@ class TestAntigravityAuth:
         tar_sha = hashlib.sha512(tar_bytes).hexdigest()
         linux_url = (
             "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-            "1.5.13-5999302598852608/linux-x64/cli_linux_x64.tar.gz"
+            "1.5.23-5999302598852608/linux-x64/cli_linux_x64.tar.gz"
         )
         linux_dest = tmp_path / "linux" / "bin" / "antigravity"
         monkeypatch.setattr(antigravity_auth, "_cli_target",
                             lambda: ("linux_amd64", "linux-x64", "cli_linux_x64.tar.gz", True))
         monkeypatch.setattr(antigravity_auth, "get_managed_agy_path", lambda: linux_dest)
         monkeypatch.setattr(antigravity_auth.http_json, "request_json",
-                            lambda url, headers, **kw: {"version": "1.5.13", "url": linux_url, "sha512": tar_sha})
+                            lambda url, headers, **kw: {"version": "1.5.23", "url": linux_url, "sha512": tar_sha})
         monkeypatch.setattr(antigravity_auth.urllib.request, "urlopen",
                             lambda req, timeout=300: io.BytesIO(tar_bytes))
 
@@ -397,12 +437,22 @@ class TestAntigravityAuth:
         assert not bad_dest.exists()
 
 
-# ---- antigravity_usage quota tests -----------------------------------------
+# ---- antigravity_usage CLI quota tests -------------------------------------
+
+def _write_fake_signin(email: str = "u@example.com") -> Path:
+    path = antigravity_auth.get_claudebar_token_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"id_token_email": email}), encoding="utf-8")
+    return path
+
 
 class TestAntigravityQuota:
-    def test_parse_live_summary_fixture_and_untouched_reset_suppression(self):
+    def test_parse_cli_usage_output_and_sentinel_reset_suppression(self):
         req_at = datetime(2026, 11, 20, 20, 0, 0, tzinfo=UTC)
-        buckets = antigravity_usage.parse_summary_buckets(LIVE_SUMMARY_FIXTURE, requested_at=req_at)
+        buckets, err, trip = antigravity_usage.parse_cli_usage_output(
+            json.dumps(LIVE_CLI_USAGE_FIXTURE), requested_at=req_at
+        )
+        assert err is None and trip is False
         five_h, weekly, extra = antigravity_usage._split_primary_and_extra(buckets)
 
         assert five_h is not None and five_h.percent == pytest.approx(74.8)
@@ -414,109 +464,158 @@ class TestAntigravityQuota:
             "Claude & GPT · 5-hour",
             "Claude & GPT · Weekly",
         ]
-        # All three untouched buckets had rolling full-window resetTime == req_at + window -> suppressed!
+        # Epoch-zero (1970-01-01) and rolling full-window sentinels on untouched buckets are suppressed.
         assert all(b.resets_at is None and b.reset_str is None for b in extra)
 
-    def test_first_host_wins_and_tier_cached_once(self, monkeypatch):
-        now = datetime.now(UTC)
-        cred = antigravity_auth.AntigravityCredential(
-            access_token="tok-123",
-            expires_at=now + timedelta(hours=1),
-            auth_method="oauth-personal",
-            email="u@example.com",
-            source="claudebar",
-        )
+    def test_fetch_runs_agy_usage_and_respects_5min_background_and_30s_manual_cooldowns(
+        self, monkeypatch, tmp_path
+    ):
+        _write_fake_signin("u@example.com")
+        fake_agy = tmp_path / "agy.exe"
+        fake_agy.write_text("bin", encoding="utf-8")
+        monkeypatch.setattr(antigravity_auth, "find_agy_executable", lambda require_usage=False: fake_agy)
+        monkeypatch.setattr(antigravity_auth, "get_agy_version", lambda p: (1, 5, 23))
+
+        now_mono = [1000.0]
+        monkeypatch.setattr(antigravity_usage.time, "monotonic", lambda: now_mono[0])
         calls = []
 
-        def fake_request_json(url, headers, timeout=10, method="GET", body=None, **kw):
-            calls.append((url, headers.get("User-Agent", "")))
-            if url.endswith("loadCodeAssist"):
-                return {
-                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro", "usesGcpTos": False},
-                    "cloudaicompanionProject": "proj-1",
-                }
-            if "daily-cloudcode-pa" in url:
-                return LIVE_SUMMARY_FIXTURE
-            # Prod host reports 100% untouched; daily host (first) must win for every overlapping bucketId.
-            return {
-                "groups": [
-                    {
-                        "displayName": "Gemini",
-                        "buckets": [
-                            {"bucketId": "gemini-5h", "remainingFraction": 1.0, "window": "5h"},
-                            {"bucketId": "gemini-weekly", "remainingFraction": 1.0, "window": "weekly"},
-                        ],
-                    }
-                ]
-            }
+        def fake_run(agy_path, profile_dir, timeout=30.0):
+            calls.append((agy_path, profile_dir))
+            return 0, json.dumps(LIVE_CLI_USAGE_FIXTURE), ""
 
-        monkeypatch.setattr(antigravity_usage.http_json, "request_json", fake_request_json)
+        monkeypatch.setattr(antigravity_usage, "run_agy_usage", fake_run)
 
-        first = antigravity_usage.fetch_antigravity_usage(credential=cred)
-        second = antigravity_usage.fetch_antigravity_usage(credential=cred)
-
-        assert first.is_valid and first.plan_type == "AI Pro"
+        first = antigravity_usage.fetch_antigravity_usage()
+        assert first.is_valid and first.from_cooldown is False
+        assert first.email == "u@example.com"
         assert first.session_percent == pytest.approx(74.8)
-        assert second.session_percent == pytest.approx(74.8)
-        # loadCodeAssist called once (cached for 24h across both fetches).
-        assert sum(1 for u, _ in calls if u.endswith("loadCodeAssist")) == 1
-        assert all(f"antigravity/hub/{antigravity_usage.ANTIGRAVITY_HUB_VERSION}" in ua for _, ua in calls)
+        assert len(calls) == 1
 
-    def test_empty_summary_falls_back_to_fetch_available_models(self, monkeypatch):
-        now = datetime.now(UTC)
-        cred = antigravity_auth.AntigravityCredential(
-            access_token="tok", expires_at=now + timedelta(hours=1), source="claudebar"
+        # Background poll 60s later reuses cached reading without spawning agy again.
+        now_mono[0] += 60.0
+        second = antigravity_usage.fetch_antigravity_usage(force=False)
+        assert second.is_valid and second.from_cooldown is True
+        assert len(calls) == 1
+
+        # Manual refresh (force=True) after 60s (>= 30s manual floor) DOES run agy again.
+        third = antigravity_usage.fetch_antigravity_usage(force=True)
+        assert third.is_valid and third.from_cooldown is False
+        assert len(calls) == 2
+
+        # Another background poll after 301s (>= 5m) runs agy again.
+        now_mono[0] += 301.0
+        fourth = antigravity_usage.fetch_antigravity_usage(force=False)
+        assert fourth.is_valid and fourth.from_cooldown is False
+        assert len(calls) == 3
+
+    def test_cooldown_reading_does_not_duplicate_quota_history(self, monkeypatch, tmp_path):
+        import data_collector
+
+        _write_fake_signin("u@example.com")
+        fake_agy = tmp_path / "agy.exe"
+        fake_agy.write_text("bin", encoding="utf-8")
+        monkeypatch.setattr(antigravity_auth, "find_agy_executable", lambda require_usage=False: fake_agy)
+        monkeypatch.setattr(antigravity_auth, "get_agy_version", lambda p: (1, 5, 23))
+        monkeypatch.setattr(
+            antigravity_usage,
+            "run_agy_usage",
+            lambda agy_path, profile_dir, timeout=30.0: (0, json.dumps(LIVE_CLI_USAGE_FIXTURE), ""),
         )
+        monkeypatch.setattr(data_collector, "save_cache", lambda **kw: None)
+        recorded = []
+        monkeypatch.setattr(data_collector.quota_history, "append", lambda *a, **kw: recorded.append(a))
 
-        def fake_request_json(url, headers, **kw):
-            if url.endswith("loadCodeAssist"):
-                return {"currentTier": {"id": "free-tier", "name": "Antigravity"}}
-            if url.endswith("retrieveUserQuotaSummary"):
-                return {"groups": []}
-            if url.endswith("fetchAvailableModels"):
-                return {
-                    "models": {
-                        "gemini-3.1-pro": {
-                            "modelProvider": "MODEL_PROVIDER_GOOGLE",
-                            "weeklyQuotaInfo": {"remainingFraction": 0.4, "resetTime": (now + timedelta(days=2)).isoformat()},
-                        },
-                        "claude-sonnet-4-6": {
-                            "modelProvider": "MODEL_PROVIDER_ANTHROPIC",
-                            "quotaInfo": {"remainingFraction": 0.75},
-                        },
-                    }
-                }
-            return {}
+        collector = data_collector.DataCollector()
+        snap1 = collector.collect_antigravity()
+        snap2 = collector.collect_antigravity()
+        assert snap1.available and snap2.available
+        assert len(recorded) == 1
 
-        monkeypatch.setattr(antigravity_usage.http_json, "request_json", fake_request_json)
-        data = antigravity_usage.fetch_antigravity_usage(credential=cred)
-        assert data.is_valid
-        assert data.plan_type == "Free"
-        assert data.weekly is not None and data.weekly.percent == pytest.approx(60.0)
-        assert any(b.label == "Claude · Quota" and b.used_percent == pytest.approx(25.0) for b in data.extra_buckets)
+    def test_cli_error_classification_and_safety_circuit_breakers(self, monkeypatch, tmp_path):
+        _write_fake_signin()
+        fake_agy = tmp_path / "agy.exe"
+        fake_agy.write_text("bin", encoding="utf-8")
+        monkeypatch.setattr(antigravity_auth, "find_agy_executable", lambda require_usage=False: fake_agy)
+        monkeypatch.setattr(antigravity_auth, "get_agy_version", lambda p: (1, 5, 23))
 
-    def test_403_terms_trips_circuit_breaker(self, monkeypatch):
-        now = datetime.now(UTC)
-        cred = antigravity_auth.AntigravityCredential(
-            access_token="tok", expires_at=now + timedelta(hours=1), source="claudebar"
+        # 1. Signed-out / expired stderr
+        monkeypatch.setattr(
+            antigravity_usage,
+            "run_agy_usage",
+            lambda *a, **kw: (1, "", "Error: Please sign in to view account usage."),
         )
+        res = antigravity_usage.fetch_antigravity_usage()
+        assert not res.is_valid and "sign-in expired" in (res.error or "").lower()
+
+        # 2. Old CLI rejecting `usage` subcommand
+        monkeypatch.setattr(
+            antigravity_usage,
+            "run_agy_usage",
+            lambda *a, **kw: (2, "", 'Error: unexpected argument "usage"'),
+        )
+        res = antigravity_usage.fetch_antigravity_usage()
+        assert not res.is_valid and "1.5.22+" in (res.error or "")
+
+        # 3. Timeout
+        def _timeout(*a, **kw):
+            raise subprocess.TimeoutExpired(cmd=["agy", "usage"], timeout=30)
+
+        monkeypatch.setattr(antigravity_usage, "run_agy_usage", _timeout)
+        res = antigravity_usage.fetch_antigravity_usage()
+        assert not res.is_valid and "timed out" in (res.error or "").lower()
+
+        # 4. Unsafe num_turns > 0 trips circuit-breaker permanently for session
         attempts = []
 
-        def fake_request_json(url, headers, **kw):
-            attempts.append(url)
-            if url.endswith("loadCodeAssist"):
-                return {}
-            raise urllib.error.HTTPError(
-                url, 403, "Forbidden", {}, io.BytesIO(b'{"error":"terms violation"}')
-            )
+        def _bad_turn(*a, **kw):
+            attempts.append(1)
+            bad = dict(LIVE_CLI_USAGE_FIXTURE, num_turns=1, conversation_id="conv-1")
+            return 0, json.dumps(bad), ""
 
-        monkeypatch.setattr(antigravity_usage.http_json, "request_json", fake_request_json)
-        first = antigravity_usage.fetch_antigravity_usage(credential=cred)
-        assert not first.is_valid and "403" in (first.error or "")
-        before = len(attempts)
-        second = antigravity_usage.fetch_antigravity_usage(credential=cred)
-        assert not second.is_valid and "403" in (second.error or "")
-        assert len(attempts) == before  # circuit-breaker stopped further HTTP calls
+        monkeypatch.setattr(antigravity_usage, "run_agy_usage", _bad_turn)
+        first = antigravity_usage.fetch_antigravity_usage()
+        second = antigravity_usage.fetch_antigravity_usage()
+        assert not first.is_valid and "polling paused" in (first.error or "").lower()
+        assert not second.is_valid and len(attempts) == 1
+
+    def test_outdated_system_vs_managed_binary_handling(self, monkeypatch, tmp_path):
+        _write_fake_signin()
+        # Outdated system binary -> reports update message, never downloads over it.
+        sys_agy = tmp_path / "sys_agy.exe"
+        sys_agy.write_text("old", encoding="utf-8")
+        monkeypatch.setattr(antigravity_auth, "find_agy_executable", lambda require_usage=False: sys_agy)
+        monkeypatch.setattr(antigravity_auth, "get_agy_version", lambda p: (1, 5, 18))
+        monkeypatch.setattr(antigravity_auth, "is_managed_agy_path", lambda p: False)
+        downloads = []
+        monkeypatch.setattr(antigravity_auth, "install_agy_executable", lambda **kw: downloads.append(1) or sys_agy)
+
+        res = antigravity_usage.fetch_antigravity_usage()
+        assert not res.is_valid and "1.5.22+" in (res.error or "")
+        assert downloads == []
+
+        # Outdated managed binary -> auto-upgrades once and then runs usage.
+        antigravity_usage.reset_runtime_state()
+        managed = tmp_path / "managed_agy.exe"
+        managed.write_text("old", encoding="utf-8")
+        ver = [(1, 5, 18)]
+
+        def _upgrade(**kw):
+            downloads.append(1)
+            ver[0] = (1, 5, 23)
+            return managed
+
+        monkeypatch.setattr(antigravity_auth, "find_agy_executable", lambda require_usage=False: managed)
+        monkeypatch.setattr(antigravity_auth, "get_agy_version", lambda p: ver[0])
+        monkeypatch.setattr(antigravity_auth, "is_managed_agy_path", lambda p: True)
+        monkeypatch.setattr(antigravity_auth, "install_agy_executable", _upgrade)
+        monkeypatch.setattr(
+            antigravity_usage,
+            "run_agy_usage",
+            lambda *a, **kw: (0, json.dumps(LIVE_CLI_USAGE_FIXTURE), ""),
+        )
+        res = antigravity_usage.fetch_antigravity_usage()
+        assert res.is_valid and downloads == [1]
 
 
 # ---- Local SQLite/protobuf reader & pricing tests --------------------------

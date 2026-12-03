@@ -95,8 +95,9 @@ class TestAssembly:
     def test_windows_are_filled_from_the_day_buckets(self, monkeypatch):
         fixed_rates(monkeypatch)
         today = date.today()
+        earlier = today - timedelta(days=10)
         days = [day(today.isoformat(), cost=1.0, tokens=100, requests=5),
-                day(today.replace(day=1).isoformat(), cost=2.0, tokens=200, requests=6)]
+                day(earlier.isoformat(), cost=2.0, tokens=200, requests=6)]
         isolate(monkeypatch, usage=du.UsageData(available=True, days=days))
         snap = dc.DataCollector().collect_deepseek()
 
@@ -104,7 +105,8 @@ class TestAssembly:
         assert snap.today_tokens == 100
         assert len(snap.daily_costs) == 31         # the chart's 31 days, zero-filled
         assert snap.daily_costs[-1] == 1.0
-        assert snap.last7_cost_usd == 1.0 + (2.0 if today.day == 1 else 0.0)
+        assert snap.daily_costs[-11] == 2.0
+        assert snap.last7_cost_usd == 1.0
 
     def test_week_tokens_track_the_week_field(self, monkeypatch):
         fixed_rates(monkeypatch)

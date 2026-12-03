@@ -1,13 +1,16 @@
-"""Google / Antigravity authentication via the official `agy` CLI.
+"""Google / Antigravity CLI management and isolated sign-in via the official `agy` binary.
 
-ClaudeBar never stores or uses any Google OAuth client ID or client secret, and
-never reads credentials belonging to other applications (such as T3 Code or the
-system keyring). Signing in from Settings runs Google's official `agy` binary
-(`agy acp --login`) against ClaudeBar's own isolated profile directory
-(`%LOCALAPPDATA%\\ClaudeBar\\antigravity` on Windows,
-`~/.local/share/claudebar/antigravity` on Linux). When ClaudeBar's short-lived
-access token expires (~1 hour), `refresh_claudebar_token()` lets `agy acp`
-renew ClaudeBar's own token file silently without opening a browser.
+ClaudeBar never stores or uses any Google OAuth client ID or client secret, never
+reads or transmits OAuth access/refresh tokens, and never touches credentials
+belonging to other applications (such as T3 Code, the user's global `~/.gemini`,
+or the shared OS keyring).
+
+Signing in from Settings runs Google's official `agy` binary (`agy acp --login`)
+against ClaudeBar's own isolated profile home (`%LOCALAPPDATA%\\ClaudeBar\\antigravity`
+on Windows, `~/.local/share/claudebar/antigravity` on Linux), storing auth under
+`<profile>/.gemini/antigravity-cli/`. Quota reads invoke `agy usage --json` directly
+against that same isolated home so `agy` handles all authentication, token renewal,
+and Google API communication internally.
 """
 
 import hashlib
@@ -24,8 +27,6 @@ import tarfile
 import threading
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -34,18 +35,21 @@ import http_json
 
 logger = logging.getLogger("claudebar")
 
-_TOKEN_SKEW = timedelta(seconds=60)
+# First Antigravity CLI release with the official read-only `agy usage --json` subcommand.
+MIN_AGY_USAGE_VERSION = (1, 5, 22)
+MIN_AGY_USAGE_VERSION_STR = "1.5.22"
 
-# Official Antigravity CLI release manifest (from pingdotgg/t3code antigravityCliRelease.ts).
+# Official Antigravity CLI release manifest (SHA-512 verified on download).
 ANTIGRAVITY_CLI_MANIFEST_BASE = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
 )
 _ANTIGRAVITY_RELEASE_PREFIX = "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
 _CODE_REDIRECT_URI = "https://antigravity.google/oauth-callback"
 _AUTH_URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\S+")
+_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
-# Environment variables stripped before launching `agy` so external API keys or
-# GCP project overrides never hijack ClaudeBar's isolated Google-account flow.
+# Environment variables stripped before launching `agy` so external API keys,
+# GCP project overrides, or the user's real HOME never hijack ClaudeBar's profile.
 _STRIPPED_ENV_KEYS = frozenset({
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -61,36 +65,50 @@ _STRIPPED_ENV_KEYS = frozenset({
     "GEMINI_HOME",
     "AGY_ACP_FORCE_FILE_STORAGE",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "BROWSER",
+    "PYTHONUNBUFFERED",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
 })
 
+_LINUX_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
 
-@dataclass
-class AntigravityCredential:
-    """OAuth access token stored inside ClaudeBar's own Antigravity profile."""
-    access_token: str = ""
-    expires_at: Optional[datetime] = None
-    auth_method: str = "oauth-personal"  # "oauth-personal" | "oauth-business"
-    email: Optional[str] = None
-    source: str = "claudebar"
+# Cache `agy --version` per (canonical_path, size, mtime_ns) so refreshes do not re-probe.
+_version_cache: dict[tuple[str, int, int], tuple[int, int, int]] = {}
+_version_lock = threading.Lock()
 
-    def is_valid(self, now: Optional[datetime] = None) -> bool:
-        if not self.access_token:
-            return False
-        if self.expires_at is None:
-            return True
-        now = now or datetime.now(timezone.utc)
-        return self.expires_at > now + _TOKEN_SKEW
+
+def reset_version_cache() -> None:
+    """Clear cached `agy --version` lookups (for tests or after upgrading `agy`)."""
+    with _version_lock:
+        _version_cache.clear()
 
 
 def get_antigravity_profile_dir() -> Path:
-    """ClaudeBar's own isolated Antigravity GEMINI_HOME directory."""
+    """ClaudeBar's own isolated Antigravity profile home directory."""
     base = _config.get_data_dir() if hasattr(_config, "get_data_dir") else _config.get_config_dir()
     return base / "antigravity"
 
 
-def get_claudebar_token_path() -> Path:
-    """Token file written by `agy acp --login` inside ClaudeBar's profile."""
-    return get_antigravity_profile_dir() / "antigravity-acp" / "antigravity-oauth-token"
+def get_claudebar_token_path(profile_dir: Optional[Path] = None) -> Path:
+    """Sign-in marker written by `agy` inside ClaudeBar's isolated profile."""
+    prof = Path(profile_dir) if profile_dir is not None else get_antigravity_profile_dir()
+    return prof / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def _get_legacy_token_path(profile_dir: Optional[Path] = None) -> Path:
+    """Legacy v1.10.0-v1.10.1 ClaudeBar profile path (`antigravity-acp/`)."""
+    prof = Path(profile_dir) if profile_dir is not None else get_antigravity_profile_dir()
+    return prof / "antigravity-acp" / "antigravity-oauth-token"
 
 
 def get_managed_agy_path() -> Path:
@@ -99,32 +117,220 @@ def get_managed_agy_path() -> Path:
     return get_antigravity_profile_dir() / "bin" / name
 
 
-def find_agy_executable() -> Optional[Path]:
-    """Locate Google's official `agy` CLI binary if installed."""
+def _chmod_private_dir(path: Path) -> None:
+    if sys.platform != "win32":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
+def _chmod_private_file(path: Path) -> None:
+    if sys.platform != "win32":
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+
+def migrate_legacy_profile(profile_dir: Optional[Path] = None) -> bool:
+    """Move ClaudeBar's own v1.10.x sign-in file into `.gemini/antigravity-cli/`.
+
+    Strictly operates inside ClaudeBar's own isolated profile directory so existing
+    ClaudeBar users do not have to sign in again after upgrading to `agy usage`.
+    Never reads or copies credentials from any other application.
+    """
+    new_path = get_claudebar_token_path(profile_dir)
+    if new_path.is_file():
+        return False
+    legacy_path = _get_legacy_token_path(profile_dir)
+    if not legacy_path.is_file():
+        return False
+    try:
+        prof = new_path.parent.parent.parent
+        gemini_dir = new_path.parent.parent
+        cli_dir = new_path.parent
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        for directory in (prof, gemini_dir, cli_dir):
+            _chmod_private_dir(directory)
+        os.replace(legacy_path, new_path)
+        _chmod_private_file(new_path)
+        logger.info("Migrated ClaudeBar Antigravity profile to .gemini/antigravity-cli")
+        return True
+    except OSError as exc:
+        logger.warning("Could not migrate ClaudeBar Antigravity profile: %s", type(exc).__name__)
+        return False
+
+
+def _read_display_email(path: Path) -> Optional[str]:
+    """Read only the display email label from ClaudeBar's profile file (never tokens)."""
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    email = data.get("id_token_email")
+    return email.strip() if isinstance(email, str) and email.strip() else None
+
+
+def has_claudebar_profile_token(profile_dir: Optional[Path] = None) -> bool:
+    """Whether ClaudeBar owns a signed-in Antigravity profile."""
+    migrate_legacy_profile(profile_dir)
+    path = get_claudebar_token_path(profile_dir)
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def claudebar_account_status(
+    profile_dir: Optional[Path] = None,
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """Return (signed_in, email, source) for Settings display."""
+    if not has_claudebar_profile_token(profile_dir):
+        return False, None, None
+    email = _read_display_email(get_claudebar_token_path(profile_dir))
+    return True, email, "claudebar"
+
+
+def sign_out_claudebar_profile(profile_dir: Optional[Path] = None) -> bool:
+    """Delete ClaudeBar's own Antigravity profile sign-in file. Returns True if removed."""
+    removed = False
+    for path in (get_claudebar_token_path(profile_dir), _get_legacy_token_path(profile_dir)):
+        try:
+            if path.is_file():
+                path.unlink()
+                removed = True
+        except OSError as exc:
+            logger.warning("Could not remove Antigravity sign-in file: %s", type(exc).__name__)
+    return removed
+
+
+def parse_agy_version(text: str) -> Optional[tuple[int, int, int]]:
+    """Parse a semantic version like `1.5.23` or `v1.5.23` from `agy --version` output."""
+    if not text or not isinstance(text, str):
+        return None
+    m = _VERSION_RE.search(text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def get_agy_version(path: Path, timeout: float = 10.0) -> Optional[tuple[int, int, int]]:
+    """Return the parsed `(major, minor, patch)` version of an `agy` binary, or None."""
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    cache_key = (
+        str(resolved).lower() if sys.platform == "win32" else str(resolved),
+        st.st_size,
+        st.st_mtime_ns,
+    )
+    with _version_lock:
+        hit = _version_cache.get(cache_key)
+        if hit is not None:
+            return hit
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    env = dict(os.environ)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    try:
+        res = subprocess.run(
+            [str(resolved), "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    ver = parse_agy_version(res.stdout) or parse_agy_version(res.stderr)
+    if ver is not None:
+        with _version_lock:
+            _version_cache[cache_key] = ver
+    return ver
+
+
+def supports_usage_command(path: Path) -> bool:
+    """Whether `path` is `agy >= 1.5.22`, which ships the official `agy usage` subcommand."""
+    ver = get_agy_version(path)
+    return ver is not None and ver >= MIN_AGY_USAGE_VERSION
+
+
+def _is_runnable_binary(path: Path) -> bool:
+    return path.is_file() and (sys.platform == "win32" or os.access(path, os.X_OK))
+
+
+def _candidate_agy_paths() -> list[Path]:
+    """Return distinct installed `agy` executables in discovery order."""
+    raw: list[Path] = []
     for candidate in ("agy", "antigravity"):
         found = shutil.which(candidate)
         if found:
-            return Path(found)
+            raw.append(Path(found))
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
-            std = Path(local_app) / "agy" / "bin" / "agy.exe"
-            if std.is_file():
-                return std
+            raw.append(Path(local_app) / "agy" / "bin" / "agy.exe")
     else:
         home = Path.home()
-        for std in (
+        raw.extend((
             home / ".local" / "bin" / "agy",
             home / ".local" / "bin" / "antigravity",
             home / ".agy" / "bin" / "agy",
             home / ".antigravity" / "bin" / "antigravity",
-        ):
-            if std.is_file() and os.access(std, os.X_OK):
-                return std
-    managed = get_managed_agy_path()
-    if managed.is_file() and (sys.platform == "win32" or os.access(managed, os.X_OK)):
-        return managed
-    return None
+        ))
+    raw.append(get_managed_agy_path())
+
+    seen: set[str] = set()
+    result: list[Path] = []
+    for path in raw:
+        if not _is_runnable_binary(path):
+            continue
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if sys.platform == "win32":
+            key = key.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def find_agy_executable(require_usage: bool = False) -> Optional[Path]:
+    """Locate Google's official `agy` CLI binary, preferring `>= 1.5.22` when multiple exist."""
+    candidates = _candidate_agy_paths()
+    if not candidates:
+        return None
+    if len(candidates) == 1 and not require_usage:
+        return candidates[0]
+    for path in candidates:
+        if supports_usage_command(path):
+            return path
+    return None if require_usage else candidates[0]
+
+
+def is_managed_agy_path(path: Path) -> bool:
+    """Whether `path` points to ClaudeBar's own downloaded `agy` binary."""
+    try:
+        a = str(path.resolve())
+        b = str(get_managed_agy_path().resolve())
+    except OSError:
+        a, b = str(path), str(get_managed_agy_path())
+    return a.lower() == b.lower() if sys.platform == "win32" else a == b
 
 
 def _cli_target() -> Optional[tuple[str, str, str, bool]]:
@@ -237,6 +443,7 @@ def install_agy_executable(
             _extract_tar_binary(dl_tmp, dest)
         else:
             os.replace(dl_tmp, dest)
+        reset_version_cache()
     finally:
         try:
             if dl_tmp.exists():
@@ -246,206 +453,45 @@ def install_agy_executable(
     return dest
 
 
-def _parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
-    if not value or not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+def _resolve_linux_ca_bundle(base_env: dict[str, str]) -> Optional[str]:
+    candidates = []
+    nix_ca = base_env.get("NIX_SSL_CERT_FILE", "").strip()
+    if nix_ca:
+        candidates.append(nix_ca)
+    candidates.extend(_LINUX_CA_BUNDLES)
+    for candidate in candidates:
+        p = Path(candidate)
+        if p.is_absolute() and p.is_file():
+            return candidate
+    return None
 
 
-def _normalize_auth_method(raw: Optional[str]) -> str:
-    if isinstance(raw, str) and raw.strip().lower() in ("oauth-business", "business", "enterprise"):
-        return "oauth-business"
-    return "oauth-personal"
+def agy_env(profile_dir: Path) -> dict[str, str]:
+    """Isolated environment for official `agy` CLI invocations (`agy usage`, `agy acp --login`).
 
-
-def parse_oauth_token_payload(text: str, source: str = "claudebar") -> Optional[AntigravityCredential]:
-    """Parse an Antigravity 1.5.x `antigravity-oauth-token` JSON payload."""
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    tok = data.get("token")
-    if not isinstance(tok, dict):
-        return None
-    access_token = tok.get("access_token")
-    if not isinstance(access_token, str) or not access_token.strip():
-        return None
-    expiry = _parse_iso_datetime(tok.get("expiry"))
-    email = data.get("id_token_email")
-    return AntigravityCredential(
-        access_token=access_token.strip(),
-        expires_at=expiry,
-        auth_method=_normalize_auth_method(data.get("auth_method")),
-        email=email.strip() if isinstance(email, str) and email.strip() else None,
-        source=source,
-    )
-
-
-def _read_token_file(path: Path, source: str = "claudebar") -> Optional[AntigravityCredential]:
-    try:
-        if not path.is_file():
-            return None
-        return parse_oauth_token_payload(path.read_text(encoding="utf-8"), source=source)
-    except OSError:
-        return None
-
-
-def discover_credential(
-    now: Optional[datetime] = None,
-) -> Optional[AntigravityCredential]:
-    """Read ClaudeBar's own Antigravity profile token (never reads other apps' tokens)."""
-    del now  # kept for signature compatibility with callers/tests
-    return _read_token_file(get_claudebar_token_path(), "claudebar")
-
-
-def claudebar_account_status(now: Optional[datetime] = None) -> tuple[bool, Optional[str], Optional[str]]:
-    """Return (signed_in, email, source) for Settings display."""
-    cred = discover_credential(now=now)
-    if cred is None:
-        return False, None, None
-    return True, cred.email, cred.source
-
-
-def has_claudebar_profile_token() -> bool:
-    """Whether ClaudeBar owns a signed-in token file in its own profile."""
-    return get_claudebar_token_path().is_file()
-
-
-def sign_out_claudebar_profile() -> bool:
-    """Delete ClaudeBar's own Antigravity profile token. Returns True if removed."""
-    path = get_claudebar_token_path()
-    try:
-        if path.is_file():
-            path.unlink()
-            return True
-    except OSError as exc:
-        logger.warning("Could not remove Antigravity token file: %s", type(exc).__name__)
-    return False
-
-
-def _agy_env(profile_dir: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIPPED_ENV_KEYS}
-    # Setting SSH_CONNECTION tells agy 1.5.x to use isolated file storage inside
-    # GEMINI_HOME instead of touching the shared OS keyring, and prevents opening a browser
-    # during background token renewal.
-    env["SSH_CONNECTION"] = os.environ.get("SSH_CONNECTION") or "127.0.0.1 0 127.0.0.1 0"
-    env["GEMINI_HOME"] = str(profile_dir)
-    env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
-    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
-    return env
-
-
-def refresh_claudebar_token(
-    timeout: float = 15.0,
-    profile_dir: Optional[Path] = None,
-) -> Optional[AntigravityCredential]:
-    """Ask Google's official `agy` binary to renew ClaudeBar's expired access token.
-
-    Runs `agy acp` against ClaudeBar's isolated profile with `SSH_CONNECTION` set,
-    sending JSON-RPC `initialize` + `authenticate`. Because `SSH_CONNECTION` is set,
-    `agy` never touches the OS keyring and never pops a browser if the refresh token
-    was revoked (it immediately returns an RPC error instead).
+    Points `HOME` (and Windows `USERPROFILE`/`HOMEDRIVE`/`HOMEPATH`) at ClaudeBar's
+    own profile directory and forces file storage so `agy` operates exclusively on
+    `<profile>/.gemini/antigravity-cli` without touching global `~/.gemini` or the
+    shared OS keyring.
     """
-    prof = Path(profile_dir or get_antigravity_profile_dir())
-    token_path = prof / "antigravity-acp" / "antigravity-oauth-token"
-    if not token_path.is_file():
-        return None
-    agy = find_agy_executable()
-    if agy is None:
-        return None
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    proc: Optional[subprocess.Popen] = None
-    try:
-        proc = subprocess.Popen(
-            [
-                str(agy),
-                "acp",
-                "--gemini-dir",
-                str(prof),
-                "--app-data-dir",
-                "antigravity-acp",
-                "--disable-telemetry",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_agy_env(prof),
-            creationflags=creationflags,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        reqs = (
-            json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {"protocolVersion": 1, "clientCapabilities": {}},
-            })
-            + "\n"
-            + json.dumps({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "authenticate",
-                "params": {"methodId": "oauth-personal"},
-            })
-            + "\n"
-        )
-        proc.stdin.write(reqs)
-        proc.stdin.flush()
-
-        # Wait for the id=2 response on a bounded timer so a hung binary cannot block refresh.
-        done = threading.Event()
-        ok = [False]
-
-        def _drain() -> None:
-            try:
-                assert proc is not None and proc.stdout is not None
-                for line in proc.stdout:
-                    try:
-                        msg = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(msg, dict) and msg.get("id") == 2:
-                        ok[0] = "error" not in msg
-                        done.set()
-                        return
-            except Exception:
-                pass
-            finally:
-                done.set()
-
-        threading.Thread(target=_drain, daemon=True).start()
-        done.wait(timeout=timeout)
-    except Exception as exc:
-        logger.debug("Antigravity token renewal skipped: %s", type(exc).__name__)
-        return None
-    finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-    renewed = _read_token_file(token_path, "claudebar")
-    return renewed if (renewed is not None and renewed.is_valid()) else None
+    prof_str = str(Path(profile_dir).resolve())
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIPPED_ENV_KEYS}
+    env["HOME"] = prof_str
+    if sys.platform == "win32":
+        env["USERPROFILE"] = prof_str
+        drive, tail = os.path.splitdrive(prof_str)
+        if drive:
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = tail or "\\"
+    elif sys.platform.startswith("linux"):
+        if "SSL_CERT_FILE" not in env and "SSL_CERT_DIR" not in env:
+            ca = _resolve_linux_ca_bundle(os.environ)
+            if ca:
+                env["SSL_CERT_FILE"] = ca
+    env["SSH_CONNECTION"] = os.environ.get("SSH_CONNECTION") or "127.0.0.1 0 127.0.0.1 0"
+    env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
 
 
 def validate_authorization_url(url: str) -> Optional[str]:
@@ -502,16 +548,13 @@ class AntigravityLoginSession:
         self._closed = False
 
     def start(self, timeout: float = 30.0) -> str:
-        """Spawn `agy acp --login` and wait for its Google sign-in URL."""
-        acp_dir = self.profile_dir / "antigravity-acp"
-        acp_dir.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32":
-            for directory in (self.profile_dir, acp_dir):
-                try:
-                    directory.chmod(0o700)
-                except OSError:
-                    pass
-        (acp_dir / "settings.json").write_text(
+        """Spawn `agy acp --login` targeting `.gemini/antigravity-cli` and wait for its URL."""
+        gemini_dir = self.profile_dir / ".gemini"
+        cli_dir = gemini_dir / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        for directory in (self.profile_dir, gemini_dir, cli_dir):
+            _chmod_private_dir(directory)
+        (cli_dir / "settings.json").write_text(
             json.dumps({"auth": {"type": "oauth-personal"}}) + "\n", encoding="utf-8"
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -520,9 +563,9 @@ class AntigravityLoginSession:
                 str(self.agy_path),
                 "acp",
                 "--gemini-dir",
-                str(self.profile_dir),
+                str(gemini_dir),
                 "--app-data-dir",
-                "antigravity-acp",
+                "antigravity-cli",
                 "--disable-telemetry",
                 "--login",
             ],
@@ -532,7 +575,7 @@ class AntigravityLoginSession:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_agy_env(self.profile_dir),
+            env=agy_env(self.profile_dir),
             creationflags=creationflags,
         )
         threading.Thread(target=self._read_output, daemon=True).start()
@@ -572,8 +615,11 @@ class AntigravityLoginSession:
             if not sent:
                 self._url_queue.put(None)
 
-    def submit_code(self, code_or_url: str, timeout: float = 60.0) -> AntigravityCredential:
-        """Send the pasted code/URL to `agy` and wait for it to store the token."""
+    def submit_code(self, code_or_url: str, timeout: float = 60.0) -> Optional[str]:
+        """Send the pasted code/URL to `agy` and wait for it to finish sign-in.
+
+        Returns the display email if present in the saved profile, or None.
+        """
         normalized = normalize_login_code(code_or_url)
         if not normalized:
             raise ValueError("Paste the code from the Google callback page, or its full URL")
@@ -609,11 +655,19 @@ class AntigravityLoginSession:
                 raise RuntimeError("Code expired or did not match this sign-in. Click Sign in to Google again.")
             raise RuntimeError(f"Google sign-in failed (exit code {exit_code}). Click Sign in to Google again.")
 
-        token_path = self.profile_dir / "antigravity-acp" / "antigravity-oauth-token"
-        cred = _read_token_file(token_path, "claudebar")
-        if cred is None or not cred.access_token:
-            raise RuntimeError("Sign-in finished but no token was saved")
-        return cred
+        token_path = get_claudebar_token_path(self.profile_dir)
+        if not token_path.is_file() or token_path.stat().st_size == 0:
+            raise RuntimeError("Sign-in finished but no profile was saved")
+        _chmod_private_file(token_path)
+
+        # Clean up any legacy v1.10.x token file so changing accounts never leaves stale auth behind.
+        legacy = _get_legacy_token_path(self.profile_dir)
+        if legacy.is_file():
+            try:
+                legacy.unlink()
+            except OSError:
+                pass
+        return _read_display_email(token_path)
 
     def cancel(self) -> None:
         if self._closed:

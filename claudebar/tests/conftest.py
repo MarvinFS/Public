@@ -114,7 +114,7 @@ def _isolated_appdata(tmp_path, monkeypatch):
     import log_parser
     monkeypatch.setattr(log_parser, "get_claude_projects_dir", lambda: tmp_path / "claude_home" / "projects")
     import antigravity_auth
-    monkeypatch.setattr(antigravity_auth, "refresh_claudebar_token", lambda timeout=15.0, profile_dir=None: None)
+    monkeypatch.setattr(antigravity_auth, "_candidate_agy_paths", lambda: [])
     import antigravity_usage
     monkeypatch.setattr(antigravity_usage, "get_conversation_dirs", lambda home=None: [])
 

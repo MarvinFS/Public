@@ -13,7 +13,7 @@ Switch providers from the header icons; right-click the tray icon for a quick su
 | Claude Code CLI | 5-hour and weekly limits, model-scoped weekly buckets, banked resets, local token and API-equivalent cost stats | Reads `~/.claude/.credentials.json`, `~/.claude/projects/`, and `~/.claude.json` fallback |
 | Codex CLI | Session and weekly (or single long) limits, banked resets, top model, local token and API-equivalent cost stats | Reads `~/.codex/auth.json` and `~/.codex/` after `codex login` |
 | DeepSeek | Account balance and billed UTC spend, token, and request totals | Browser sign-in in Settings, pasted `userToken`, or `DEEPSEEK_USER_TOKEN` |
-| Google (Antigravity) | Gemini 5-hour and weekly limits, Argon/Carbon and Claude & GPT buckets, plan badge, local SQLite conversation costs | Isolated profile via Google's `agy` CLI (Sign in to Google in Settings; downloads and SHA-512 verifies `agy` if absent) |
+| Google (Antigravity) | Gemini 5-hour and weekly limits, Argon/Carbon and Claude & GPT buckets, local SQLite conversation costs | Official `agy` CLI (`>= 1.5.22`, `agy usage --json`) against ClaudeBar's isolated profile (downloads and SHA-512 verifies `agy` if absent) |
 
 Not supported: Claude Desktop, ChatGPT web (cookie auth), and GitHub Copilot (org/enterprise API only).
 
@@ -53,7 +53,7 @@ Run tests with `python -m pytest`. Custom `app_icon.png` and `app_icon.ico` file
 | DeepSeek token | DPAPI in `%LOCALAPPDATA%\ClaudeBar\secrets\` | Desktop keyring or `~/.local/share/claudebar/secrets/` |
 | Isolated Google profile | `%LOCALAPPDATA%\ClaudeBar\antigravity\` | `~/.local/share/claudebar/antigravity/` |
 
-Credentials are never stored in `config.json`. ClaudeBar never modifies Claude Code or Codex credentials; expired tokens display the last cached snapshot marked `(cached)` until refreshed in the CLI. Google access tokens (~1 hour) renew silently through `agy` against ClaudeBar's isolated profile.
+Credentials are never stored in `config.json`. ClaudeBar never modifies Claude Code or Codex credentials; expired tokens display the last cached snapshot marked `(cached)` until refreshed in the CLI. Google sign-in, token renewal, and quota reads run exclusively through Google's official `agy` CLI (`agy usage --json`) against ClaudeBar's isolated profile.
 
 Open the log from the tray menu (Open log file), or start with `--debug` for per-refresh logging.
 

@@ -1,31 +1,34 @@
-"""Fetch Google Antigravity subscription limits and local conversation DB usage.
+"""Fetch Google Antigravity subscription limits via the official `agy usage --json` CLI
+and decode local Antigravity SQLite conversation DB usage statistics.
 
-Quota collection uses read-only access tokens discovered by `antigravity_auth`
-(zero hardcoded OAuth client secrets, never refreshes OAuth tokens directly).
-Local token and API-equivalent cost statistics are decoded from Antigravity's
-SQLite conversation databases (ported from T3 Code's `antigravityUsageReader.ts`).
+ClaudeBar makes zero direct HTTP calls to Google internal endpoints and never reads
+or transmits OAuth access/refresh tokens. All quota queries go through Google's
+official unmodified `agy` binary (>= 1.5.22) running against ClaudeBar's isolated
+profile home (`%LOCALAPPDATA%\\ClaudeBar\\antigravity` on Windows,
+`~/.local/share/claudebar/antigravity` on Linux).
+
+Local token and API-equivalent cost statistics are decoded read-only from
+Antigravity's SQLite conversation databases (no network calls).
 """
 
 import json
 import logging
 import math
 import os
-import platform
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.request import pathname2url
 
 import antigravity_auth
 import codex_pricing
-import http_json
 import pricing
 from models import (
     DAILY_HISTORY_DAYS,
@@ -39,50 +42,37 @@ from models import (
 
 logger = logging.getLogger("claudebar")
 
-# Named version constants (mirrors CLAUDE_CLI_VERSION in oauth_usage.py).
-ANTIGRAVITY_HUB_VERSION = "2.24.0"
-ANTIGRAVITY_HUB_CL = "963137146"
-
-DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com"
-PROD_ENDPOINT = "https://cloudcode-pa.googleapis.com"
-_ENDPOINTS = {
-    "oauth-personal": (DAILY_ENDPOINT, PROD_ENDPOINT),
-    "oauth-business": (PROD_ENDPOINT, DAILY_ENDPOINT),
-}
 _SUMMARY_WINDOW_HOURS = {
     "5h": float(SESSION_WINDOW_HOURS),
     "weekly": float(WEEKLY_WINDOW_HOURS),
 }
 
-# Tier metadata from loadCodeAssist changes rarely; cache per token/account for 24 h.
-_TIER_CACHE_TTL_SECONDS = 24 * 3600
-_tier_cache: dict[str, tuple[float, Optional[str], Optional[str], bool]] = {}
-_tier_lock = threading.Lock()
+# Each `agy` launch unpacks its bundled runtime; cap automatic background polling to
+# at most once every 5 minutes (matching T3 Code) and guard manual refreshes to 30s.
+MIN_POLL_INTERVAL_SECONDS = 300.0
+MANUAL_POLL_INTERVAL_SECONDS = 30.0
+USAGE_COMMAND_TIMEOUT_SECONDS = 30.0
 
-# Circuit-breaker: if Google returns HTTP 403 indicating terms/service disabled,
-# stop polling for the rest of the session instead of repeating every 5 minutes.
+# Session state guarded by _state_lock:
+# - _service_disabled_reason: circuit-breaker on terms/disabled or unexpected turn execution
+# - _last_poll_mono / _last_poll_result: cooldown cache for valid `agy usage` readings
+# - _managed_upgrade_attempted: upgrade ClaudeBar's own managed `agy` at most once per session
 _service_disabled_reason: Optional[str] = None
+_last_poll_mono: Optional[float] = None
+_last_poll_result: Optional["AntigravityUsageData"] = None
+_managed_upgrade_attempted: bool = False
 _state_lock = threading.Lock()
 
 
-def antigravity_user_agent() -> str:
-    """User-Agent matching T3 Code's `antigravityUsageLimits.ts`."""
-    os_name = "win32" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "linux")
-    machine = platform.machine().lower()
-    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
-    return (
-        f"antigravity/hub/{ANTIGRAVITY_HUB_VERSION} "
-        f"(aidev_client; os_type={os_name}; arch={arch}; cl={ANTIGRAVITY_HUB_CL})"
-    )
-
-
 def reset_runtime_state() -> None:
-    """Clear in-memory tier cache, circuit-breaker, and DB cache (for tests / sign-out)."""
-    global _service_disabled_reason
+    """Clear in-memory cooldown cache, circuit-breaker, version cache, and DB cache."""
+    global _service_disabled_reason, _last_poll_mono, _last_poll_result, _managed_upgrade_attempted
     with _state_lock:
         _service_disabled_reason = None
-    with _tier_lock:
-        _tier_cache.clear()
+        _last_poll_mono = None
+        _last_poll_result = None
+        _managed_upgrade_attempted = False
+    antigravity_auth.reset_version_cache()
     reset_db_cache()
 
 
@@ -102,13 +92,15 @@ class AntigravityUsageWindow:
 
 @dataclass
 class AntigravityUsageData:
-    """Rate-limit and subscription tier data from Google Antigravity."""
+    """Rate-limit data reported by `agy usage --json`."""
     five_hour: Optional[AntigravityUsageWindow] = None
     weekly: Optional[AntigravityUsageWindow] = None
     extra_buckets: list[QuotaBucket] = field(default_factory=list)
     plan_type: Optional[str] = None
     email: Optional[str] = None
     error: Optional[str] = None
+    fetched_at: Optional[datetime] = None
+    from_cooldown: bool = False
 
     @property
     def is_valid(self) -> bool:
@@ -152,16 +144,23 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def _summary_reset_time(
+def _cli_reset_time(
     bucket: dict,
     window_hours: Optional[float],
     requested_at: datetime,
 ) -> Optional[datetime]:
-    """Suppress rolling full-window reset times on untouched buckets (T3 `summaryResetTime`)."""
-    resets_at = _parse_iso(bucket.get("resetTime"))
+    """Parse a bucket reset timestamp, dropping untouched-bucket sentinels.
+
+    `agy usage --json` reports Unix epoch (`1970-01-01T00:00:00Z`) for untouched
+    buckets whose window has not started yet; also guard against rolling
+    `now + window_hours` sentinels when `remaining_fraction == 1` and no description.
+    """
+    resets_at = _parse_iso(bucket.get("reset_time"))
     if resets_at is None:
         return None
-    rem = bucket.get("remainingFraction")
+    if resets_at.timestamp() <= 0:
+        return None
+    rem = bucket.get("remaining_fraction")
     if (
         rem == 1
         and bucket.get("description") is None
@@ -172,33 +171,68 @@ def _summary_reset_time(
     return resets_at
 
 
-def parse_summary_buckets(data: dict, requested_at: Optional[datetime] = None) -> list[QuotaBucket]:
-    """Parse `retrieveUserQuotaSummary` JSON into normalized `QuotaBucket` rows."""
+def parse_cli_usage_output(
+    stdout: str,
+    requested_at: Optional[datetime] = None,
+) -> tuple[list[QuotaBucket], Optional[str], bool]:
+    """Parse `agy usage --json` stdout into `(buckets, error, unsafe_turn)`.
+
+    `unsafe_turn` is True if the CLI unexpectedly reported `num_turns > 0` or a
+    non-empty `conversation_id`, signaling the caller to trip the circuit-breaker.
+    """
+    try:
+        data = json.loads((stdout or "").strip())
+    except (ValueError, TypeError):
+        return [], "Antigravity CLI returned invalid usage output", False
     if not isinstance(data, dict):
-        return []
+        return [], "Antigravity CLI returned unexpected usage output", False
+
+    # Safety guard: `agy usage` must never execute a model turn or create a conversation.
+    num_turns = data.get("num_turns")
+    conv_id = str(data.get("conversation_id") or "").strip()
+    if (isinstance(num_turns, (int, float)) and not isinstance(num_turns, bool) and num_turns > 0) or conv_id:
+        return [], "Antigravity CLI unexpectedly started a conversation; polling paused", True
+
+    if data.get("status") != "SUCCESS":
+        err = str(data.get("error") or "").strip()
+        if err:
+            low = err.lower()
+            if "please sign in" in low or "authentication required" in low:
+                return [], "Google sign-in expired - sign in again in Settings", False
+            if any(k in low for k in ("terms", "disabled", "suspended", "violation")):
+                return [], "Antigravity access restricted; polling paused", True
+        return [], "Antigravity CLI reported an unsuccessful usage read", False
+
+    cmd = data.get("command")
+    if not isinstance(cmd, dict) or cmd.get("name") != "usage":
+        return [], "Antigravity CLI returned unexpected command output", False
+    cmd_data = cmd.get("data")
+    if not isinstance(cmd_data, dict):
+        return [], "Antigravity CLI returned no quota data", False
+
     requested_at = requested_at or datetime.now(timezone.utc)
-    raw_groups = data.get("groups")
+    raw_groups = cmd_data.get("groups")
     if isinstance(raw_groups, list) and any(
         isinstance(g, dict) and isinstance(g.get("buckets"), list) and g["buckets"]
         for g in raw_groups
     ):
         groups = [g for g in raw_groups if isinstance(g, dict)]
-    elif isinstance(data.get("buckets"), list):
-        groups = [{"buckets": data["buckets"]}]
+    elif isinstance(cmd_data.get("buckets"), list):
+        groups = [{"buckets": cmd_data["buckets"]}]
     else:
-        return []
+        return [], "Antigravity returned no quota data", False
 
     by_id: dict[str, QuotaBucket] = {}
     for group in groups:
-        group_name = str(group.get("displayName") or "").strip()
+        group_name = str(group.get("name") or "").strip()
         for bucket in group.get("buckets") or []:
             if not isinstance(bucket, dict) or bucket.get("disabled"):
                 continue
-            bid = bucket.get("bucketId")
+            bid = bucket.get("id")
             if not isinstance(bid, str) or not bid.strip():
                 continue
             bid = bid.strip()
-            rem = bucket.get("remainingFraction")
+            rem = bucket.get("remaining_fraction")
             if isinstance(rem, bool) or not isinstance(rem, (int, float)) or not math.isfinite(rem):
                 continue
             used = (1.0 - max(0.0, min(1.0, float(rem)))) * 100.0
@@ -223,10 +257,10 @@ def parse_summary_buckets(data: dict, requested_at: Optional[datetime] = None) -
                 cadence = "5-hour"
                 window_key = "5h"
             else:
-                cadence = str(bucket.get("displayName") or "").strip() or "Quota"
+                cadence = str(bucket.get("name") or "").strip() or "Quota"
                 window_key = "other"
 
-            resets_at = _summary_reset_time(bucket, window_hours, requested_at)
+            resets_at = _cli_reset_time(bucket, window_hours, requested_at)
             by_id[bid] = QuotaBucket(
                 bucket_id=bid,
                 label=f"{family} \u00b7 {cadence}",
@@ -236,52 +270,10 @@ def parse_summary_buckets(data: dict, requested_at: Optional[datetime] = None) -
                 reset_str=reset_words(resets_at),
                 window_hours=window_hours or 0.0,
             )
-    return list(by_id.values())
 
-
-def parse_models_fallback(data: dict) -> list[QuotaBucket]:
-    """Parse `fetchAvailableModels` when `retrieveUserQuotaSummary` returns no buckets."""
-    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
-        return []
-    by_id: dict[str, QuotaBucket] = {}
-    for model_id, info in data["models"].items():
-        if not isinstance(info, dict):
-            continue
-        provider = str(info.get("modelProvider") or "")
-        mid = str(model_id)
-        if provider == "MODEL_PROVIDER_GOOGLE" or mid.startswith("gemini-"):
-            family = "Gemini"
-        elif provider == "MODEL_PROVIDER_ANTHROPIC" or mid.startswith("claude-"):
-            family = "Claude"
-        elif provider == "MODEL_PROVIDER_OPENAI" or mid.startswith("gpt-"):
-            family = "GPT"
-        else:
-            continue
-        for suffix, key, window_key, window_hours in (
-            ("quota", "quotaInfo", "other", 0.0),
-            ("weekly", "weeklyQuotaInfo", "weekly", float(WEEKLY_WINDOW_HOURS)),
-        ):
-            quota = info.get(key)
-            if not isinstance(quota, dict):
-                continue
-            rem = quota.get("remainingFraction")
-            if isinstance(rem, bool) or not isinstance(rem, (int, float)) or not math.isfinite(rem):
-                continue
-            used = (1.0 - max(0.0, min(1.0, float(rem)))) * 100.0
-            resets_at = _parse_iso(quota.get("resetTime"))
-            bid = f"{family.lower()}-{suffix}"
-            prev = by_id.get(bid)
-            if prev is None or used > prev.used_percent:
-                by_id[bid] = QuotaBucket(
-                    bucket_id=bid,
-                    label=f"{family} \u00b7 {'Weekly' if suffix == 'weekly' else 'Quota'}",
-                    window=window_key,
-                    used_percent=used,
-                    resets_at=resets_at,
-                    reset_str=reset_words(resets_at),
-                    window_hours=window_hours,
-                )
-    return list(by_id.values())
+    if not by_id:
+        return [], "Antigravity returned no quota data", False
+    return list(by_id.values()), None, False
 
 
 def _split_primary_and_extra(
@@ -334,186 +326,145 @@ def _split_primary_and_extra(
     return five_hour, weekly, extra
 
 
-def _parse_tier_plan(data: dict) -> tuple[Optional[str], Optional[str], bool]:
-    """Extract (plan_badge, project_id, uses_gcp_tos) from `loadCodeAssist`."""
-    if not isinstance(data, dict):
-        return None, None, False
-    paid = data.get("paidTier") if isinstance(data.get("paidTier"), dict) else None
-    current = data.get("currentTier") if isinstance(data.get("currentTier"), dict) else None
-    tier = paid or current or {}
-    raw_name = str(tier.get("name") or "").strip()
-    raw_id = str(tier.get("id") or "").strip().lower()
-    if "ultra" in raw_id or "ultra" in raw_name.lower():
-        plan = "AI Ultra"
-    elif "pro" in raw_id or "pro" in raw_name.lower():
-        plan = "AI Pro"
-    elif "free" in raw_id or raw_name.lower() == "antigravity":
-        plan = "Free"
-    elif raw_name:
-        plan = raw_name
-    else:
-        plan = None
-    project = data.get("cloudaicompanionProject")
-    project_id = project.strip() if isinstance(project, str) and project.strip() else None
-    uses_gcp_tos = bool(tier.get("usesGcpTos"))
-    return plan, project_id, uses_gcp_tos
+def run_agy_usage(
+    agy_path: Path,
+    profile_dir: Path,
+    timeout: float = USAGE_COMMAND_TIMEOUT_SECONDS,
+) -> tuple[int, str, str]:
+    """Run the official `agy --log-file <devnull> usage --json` subcommand against `profile_dir`."""
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    res = subprocess.run(
+        [str(agy_path), "--log-file", os.devnull, "usage", "--json"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(profile_dir),
+        env=antigravity_auth.agy_env(profile_dir),
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+    return res.returncode, res.stdout, res.stderr
 
 
-def _headers(access_token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": antigravity_user_agent(),
-    }
+def _resolve_usage_binary() -> tuple[Optional[Path], Optional[str]]:
+    """Find an `agy >= 1.5.22` executable, auto-upgrading ClaudeBar's own managed copy once if old."""
+    global _managed_upgrade_attempted
+    agy = antigravity_auth.find_agy_executable()
+    if agy is None:
+        return None, "Antigravity CLI not found - sign in again in Settings"
+
+    ver = antigravity_auth.get_agy_version(agy)
+    if ver is not None and ver < antigravity_auth.MIN_AGY_USAGE_VERSION:
+        if antigravity_auth.is_managed_agy_path(agy):
+            should_upgrade = False
+            with _state_lock:
+                if not _managed_upgrade_attempted:
+                    _managed_upgrade_attempted = True
+                    should_upgrade = True
+            if should_upgrade:
+                try:
+                    agy = antigravity_auth.install_agy_executable()
+                    ver = antigravity_auth.get_agy_version(agy)
+                except Exception as exc:
+                    logger.warning("Could not update managed Antigravity CLI: %s", type(exc).__name__)
+        if ver is not None and ver < antigravity_auth.MIN_AGY_USAGE_VERSION:
+            return None, (
+                f"Update Antigravity CLI to {antigravity_auth.MIN_AGY_USAGE_VERSION_STR}+ "
+                f"to view limits"
+            )
+    return agy, None
 
 
-def _ccpa_post(endpoint: str, operation: str, access_token: str, body: dict) -> dict:
-    url = f"{endpoint}/v1internal:{operation}"
-    data = http_json.request_json(url, _headers(access_token), timeout=10, method="POST", body=body)
-    return data if isinstance(data, dict) else {}
-
-
-def _check_403_disable(exc: urllib.error.HTTPError) -> Optional[str]:
-    """Inspect a 403 error body for terms/disabled signals and trip circuit-breaker if found."""
+def _trip_circuit_breaker(msg: str) -> None:
     global _service_disabled_reason
-    if exc.code != 403:
-        return None
-    try:
-        body = exc.read().decode("utf-8", errors="ignore").lower()
-    except Exception:
-        body = ""
-    if any(needle in body for needle in ("terms", "disabled", "suspended", "violation", "subscription_required")):
-        msg = "Antigravity access restricted (HTTP 403); polling paused"
-        with _state_lock:
-            _service_disabled_reason = msg
-        logger.warning("%s", msg)
-        return msg
-    return None
-
-
-def _load_cached_tier(
-    cred: antigravity_auth.AntigravityCredential,
-) -> tuple[Optional[str], Optional[str], bool]:
-    cache_key = cred.email or cred.source or "default"
-    now_mono = time.monotonic()
-    with _tier_lock:
-        hit = _tier_cache.get(cache_key)
-        if hit and now_mono - hit[0] < _TIER_CACHE_TTL_SECONDS:
-            return hit[1], hit[2], hit[3]
-
-    endpoint = _ENDPOINTS.get(cred.auth_method, _ENDPOINTS["oauth-personal"])[0]
-    body = {
-        "metadata": {
-            "ideType": "ANTIGRAVITY",
-            "platform": "WINDOWS_AMD64" if sys.platform == "win32" else "LINUX_AMD64",
-            "pluginType": "GEMINI",
-        }
-    }
-    try:
-        resp = _ccpa_post(endpoint, "loadCodeAssist", cred.access_token, body)
-        plan, project_id, uses_gcp_tos = _parse_tier_plan(resp)
-        with _tier_lock:
-            _tier_cache[cache_key] = (now_mono, plan, project_id, uses_gcp_tos)
-        return plan, project_id, uses_gcp_tos
-    except urllib.error.HTTPError as exc:
-        _check_403_disable(exc)
-        return None, None, False
-    except Exception:
-        return None, None, False
+    with _state_lock:
+        _service_disabled_reason = msg
+    logger.warning("%s", msg)
 
 
 def fetch_antigravity_usage(
-    credential: Optional[antigravity_auth.AntigravityCredential] = None,
+    force: bool = False,
+    profile_dir: Optional[Path] = None,
 ) -> AntigravityUsageData:
-    """Fetch Antigravity rate limits and plan tier using a read-only access token."""
+    """Fetch Antigravity rate limits exclusively via the official `agy usage --json` CLI."""
+    global _last_poll_mono, _last_poll_result
     with _state_lock:
         if _service_disabled_reason:
             return AntigravityUsageData(error=_service_disabled_reason)
 
-    cred = credential if credential is not None else antigravity_auth.discover_credential()
-    if cred is None:
+    prof = Path(profile_dir) if profile_dir is not None else antigravity_auth.get_antigravity_profile_dir()
+    signed_in, email, _ = antigravity_auth.claudebar_account_status(profile_dir=prof)
+    if not signed_in:
         return AntigravityUsageData(error="Sign in to Google in Settings")
-    if not cred.is_valid():
-        if credential is None:
-            renewed = antigravity_auth.refresh_claudebar_token()
-            if renewed is not None and renewed.is_valid():
-                cred = renewed
-        if not cred.is_valid():
+
+    # Enforce cooldown between `agy` spawns (5 min background, 30s manual refresh).
+    now_mono = time.monotonic()
+    min_gap = MANUAL_POLL_INTERVAL_SECONDS if force else MIN_POLL_INTERVAL_SECONDS
+    with _state_lock:
+        if (
+            _last_poll_result is not None
+            and _last_poll_mono is not None
+            and (now_mono - _last_poll_mono) < min_gap
+        ):
+            return replace(_last_poll_result, from_cooldown=True)
+
+    agy, bin_err = _resolve_usage_binary()
+    if bin_err or agy is None:
+        return AntigravityUsageData(email=email, error=bin_err or "Antigravity CLI not found")
+
+    requested_at = datetime.now(timezone.utc)
+    try:
+        rc, stdout, stderr = run_agy_usage(agy, prof, timeout=USAGE_COMMAND_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return AntigravityUsageData(email=email, error="Antigravity CLI timed out")
+    except OSError as exc:
+        return AntigravityUsageData(email=email, error=f"Could not launch Antigravity CLI: {type(exc).__name__}")
+
+    if rc != 0:
+        low = (stderr or "").lower()
+        if "please sign in" in low or "authentication required" in low:
             return AntigravityUsageData(
-                email=cred.email,
+                email=email,
                 error="Google sign-in expired - sign in again in Settings",
             )
+        if 'unexpected argument "usage"' in low or "unknown command" in low:
+            return AntigravityUsageData(
+                email=email,
+                error=(
+                    f"Update Antigravity CLI to {antigravity_auth.MIN_AGY_USAGE_VERSION_STR}+ "
+                    f"to view limits"
+                ),
+            )
+        if any(k in low for k in ("terms", "disabled", "suspended", "violation", "subscription_required")):
+            msg = "Antigravity access restricted; polling paused"
+            _trip_circuit_breaker(msg)
+            return AntigravityUsageData(email=email, error=msg)
+        # Never log raw CLI output (only exit code).
+        logger.debug("agy usage exited with code %d", rc)
+        return AntigravityUsageData(email=email, error=f"Antigravity CLI failed (exit {rc})")
 
-    plan_type, project_id, uses_gcp_tos = _load_cached_tier(cred)
-    with _state_lock:
-        if _service_disabled_reason:
-            return AntigravityUsageData(email=cred.email, error=_service_disabled_reason)
+    buckets, parse_err, trip = parse_cli_usage_output(stdout, requested_at=requested_at)
+    if parse_err:
+        if trip:
+            _trip_circuit_breaker(parse_err)
+        return AntigravityUsageData(email=email, error=parse_err)
 
-    auth_key = "oauth-business" if (cred.auth_method == "oauth-business" or uses_gcp_tos) else "oauth-personal"
-    endpoints = _ENDPOINTS[auth_key]
-    body = {"project": project_id} if project_id else {}
-
-    merged: dict[str, QuotaBucket] = {}
-    last_error: Optional[str] = None
-    for ep in endpoints:
-        try:
-            requested_at = datetime.now(timezone.utc)
-            resp = _ccpa_post(ep, "retrieveUserQuotaSummary", cred.access_token, body)
-            for b in parse_summary_buckets(resp, requested_at=requested_at):
-                if b.bucket_id not in merged:
-                    merged[b.bucket_id] = b
-        except urllib.error.HTTPError as exc:
-            disabled = _check_403_disable(exc)
-            if disabled:
-                return AntigravityUsageData(email=cred.email, error=disabled)
-            if exc.code == 401:
-                return AntigravityUsageData(
-                    email=cred.email,
-                    error="Antigravity token expired or invalid",
-                )
-            last_error = f"HTTP {exc.code}: {exc.reason}"
-        except urllib.error.URLError as exc:
-            last_error = f"Network error: {exc.reason}"
-        except Exception as exc:
-            last_error = str(exc)
-
-    # Match upstream antigravityUsageLimits.ts: fall back to fetchAvailableModels
-    # only when retrieveUserQuotaSummary returned zero buckets.
-    if not merged:
-        for ep in endpoints:
-            try:
-                resp = _ccpa_post(ep, "fetchAvailableModels", cred.access_token, body)
-                for b in parse_models_fallback(resp):
-                    if b.bucket_id not in merged:
-                        merged[b.bucket_id] = b
-            except urllib.error.HTTPError as exc:
-                disabled = _check_403_disable(exc)
-                if disabled:
-                    return AntigravityUsageData(email=cred.email, error=disabled)
-                if exc.code == 401:
-                    return AntigravityUsageData(
-                        email=cred.email, error="Antigravity token expired or invalid"
-                    )
-                last_error = f"HTTP {exc.code}: {exc.reason}"
-            except Exception as exc:
-                last_error = str(exc)
-
-    if not merged:
-        return AntigravityUsageData(
-            email=cred.email,
-            plan_type=plan_type,
-            error=last_error or "Antigravity returned no quota data",
-        )
-
-    five_hour, weekly, extra = _split_primary_and_extra(list(merged.values()))
-    return AntigravityUsageData(
+    five_hour, weekly, extra = _split_primary_and_extra(buckets)
+    result = AntigravityUsageData(
         five_hour=five_hour,
         weekly=weekly,
         extra_buckets=extra,
-        plan_type=plan_type,
-        email=cred.email,
+        email=email,
+        fetched_at=datetime.now(),
+        from_cooldown=False,
     )
+    with _state_lock:
+        _last_poll_mono = time.monotonic()
+        _last_poll_result = result
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -837,7 +788,7 @@ def _remember_model(models: dict[int, Optional[str]], model_id: int, model: Opti
 
 
 def _read_database(db_path: Path, fallback_ts_ms: int) -> Optional[tuple[list[_Candidate], dict[int, Optional[str]]]]:
-    uri = f"file:{urllib.request.pathname2url(str(db_path))}?mode=ro"
+    uri = f"file:{pathname2url(str(db_path))}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.5)
     except sqlite3.Error:
@@ -982,9 +933,13 @@ def get_conversation_dirs(home: Optional[Path] = None) -> list[Path]:
                         raw_roots.append(conv)
             except OSError:
                 pass
-        cb_conv = antigravity_auth.get_antigravity_profile_dir() / "antigravity-acp" / "conversations"
-        if cb_conv.is_dir():
-            raw_roots.append(cb_conv)
+        prof = antigravity_auth.get_antigravity_profile_dir()
+        for cb_conv in (
+            prof / ".gemini" / "antigravity-cli" / "conversations",
+            prof / "antigravity-acp" / "conversations",
+        ):
+            if cb_conv.is_dir():
+                raw_roots.append(cb_conv)
 
     seen: set[str] = set()
     result: list[Path] = []

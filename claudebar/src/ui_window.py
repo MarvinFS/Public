@@ -164,6 +164,8 @@ def _antigravity_status_for(snapshot) -> tuple:
             return "muted", "Not signed in"
         if "expired" in low or "invalid" in low:
             return "warn", "Sign-in expired"
+        if "update antigravity" in low:
+            return "attention", "Update agy CLI"
         if "403" in err or "restricted" in low:
             return "attention", "Access restricted"
         return "warn", "Connection error"
@@ -761,7 +763,10 @@ class SettingsDialog(_Scaled):
     def _run_ag_start(self):
         try:
             agy = antigravity_auth.find_agy_executable()
-            if agy is None:
+            if agy is None or (
+                antigravity_auth.is_managed_agy_path(agy)
+                and not antigravity_auth.supports_usage_command(agy)
+            ):
                 def _prog(msg):
                     self._ag_progress = msg
                 agy = antigravity_auth.install_agy_executable(on_progress=_prog)

@@ -63,7 +63,7 @@ Throne will be set up to:
    - Location: Any country outside Russia with unrestricted internet
    - Setup: Linux VPS with XRAY-core
 
-   **Don't have a server?** See [linux-vpn-manager](../linux-vpn-manager) for automated XRAY+VLESS+Reality deployment on a VPS.
+   **Don't have a server?** Deploy XRAY+VLESS+Reality on a Linux VPS before continuing.
 
 2. **Throne 1.0.13 or later** installed on Windows client
    - Download from [GitHub Releases](https://github.com/throneproj/Throne/releases)
